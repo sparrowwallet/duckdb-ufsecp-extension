@@ -151,14 +151,14 @@ if(UFSECP_ENABLE_CUDA)
     list(APPEND UFSECP_LIBS CUDA::cudart_static)
 endif()
 if(UFSECP_ENABLE_OPENCL)
-    # Remove the direct OpenCL link from secp256k1_opencl — our opencl_loader.cpp
+    # Sever the direct OpenCL link from secp256k1_opencl — our opencl_loader.cpp
     # provides cl* trampoline symbols and loads libOpenCL at runtime via dlopen.
+    # Clearing INTERFACE_LINK_LIBRARIES is the load-bearing line: secp256k1_opencl
+    # is a static library, so its PRIVATE OpenCL::OpenCL dependency reaches
+    # consumers only through that property. Verified with ldd/readelf: neither
+    # the duckdb binary nor the loadable extension carries a libOpenCL NEEDED
+    # entry. Re-verify after any library bump.
     set_target_properties(secp256k1_opencl PROPERTIES INTERFACE_LINK_LIBRARIES "")
-    get_target_property(_ocl_libs secp256k1_opencl LINK_LIBRARIES)
-    if(_ocl_libs)
-        list(REMOVE_ITEM _ocl_libs "${OpenCL_LIBRARY}")
-        set_target_properties(secp256k1_opencl PROPERTIES LINK_LIBRARIES "${_ocl_libs}")
-    endif()
     list(APPEND UFSECP_LIBS secp256k1_opencl ${CMAKE_DL_LIBS})
 endif()
 if(UFSECP_ENABLE_METAL)
