@@ -12,7 +12,18 @@
 #include <vector>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <string>
+
+#ifdef _WIN32
+#include <process.h>
+#define UFSECP_GETPID _getpid
+#else
+#include <unistd.h>
+#define UFSECP_GETPID getpid
+#endif
 
 #include "opencl_fused_kernel_source.h"
 
@@ -50,6 +61,193 @@ static std::mutex g_ocl_lut_mutex;
 
 // Spend key buffer is per-batch (in UfsecpOclBatchState), not global, since
 // concurrent scans may carry different keys.
+
+// ============================================================================
+// Program binary cache
+// ============================================================================
+// The runtime compile of the embedded fused kernel costs minutes on a cold
+// driver cache (~212s on NVIDIA 580.x) and the driver's own cache is not
+// guaranteed (eviction, CUDA_CACHE_DISABLE, ephemeral $HOME). Cache the built
+// program binary next to the library's fixed-base cache and reload it with
+// clCreateProgramWithBinary on later starts (~0.4s). Every operation here is
+// best-effort: any failure falls back to the normal source compile. The cache
+// key covers everything that invalidates a binary — the embedded kernel
+// source, the device name, and the driver version. A stale binary against a
+// new driver is undefined behavior, not a clean miss, so the key discipline
+// matters more than the cache itself.
+
+// Build options for the fused kernel. Named so the source-compile call and the
+// cache key cannot drift: changing the flags changes the key, invalidating old
+// binaries automatically.
+static constexpr const char *kOclBuildOptions = "-cl-std=CL1.2 -cl-fast-relaxed-math -cl-mad-enable";
+
+static std::string OclBinaryCacheDir() {
+	// Explicit override for this cache specifically.
+	if (const char *env = getenv("UFSECP_OPENCL_CACHE_DIR"))
+		return env;
+	// Co-locate with the library's fixed-base cache so the two live and are
+	// cleared together. Frigate points the engine at its own directory via
+	// ufsecp_set_cache_dir(), which sets SECP256K1_CACHE_PATH to a full file
+	// path (…/cache_w12.bin); its parent is the cache directory. This runs at
+	// scan time (lazy UfsecpOclDetect), after that call, so the env var is set.
+	// SECP256K1_CACHE_DIR is the library's directory-level setting. Both are
+	// honored before the platform defaults so the binary lands next to
+	// cache_w12.bin in every deployment, not only the default-path one.
+	if (const char *cache_path = getenv("SECP256K1_CACHE_PATH")) {
+		std::filesystem::path parent = std::filesystem::path(cache_path).parent_path();
+		if (!parent.empty())
+			return parent.string();
+	}
+	if (const char *cache_dir = getenv("SECP256K1_CACHE_DIR"); cache_dir && *cache_dir)
+		return cache_dir;
+#ifdef _WIN32
+	const char *base = getenv("LOCALAPPDATA");
+	return base ? std::string(base) + "\\secp256k1" : std::string();
+#elif defined(__APPLE__)
+	const char *home = getenv("HOME");
+	return home ? std::string(home) + "/Library/Caches/secp256k1" : std::string();
+#else
+	if (const char *xdg = getenv("XDG_CACHE_HOME"))
+		return std::string(xdg) + "/secp256k1";
+	const char *home = getenv("HOME");
+	return home ? std::string(home) + "/.cache/secp256k1" : std::string();
+#endif
+}
+
+static std::string OclBinaryCachePath(cl_device_id device) {
+	std::string dir = OclBinaryCacheDir();
+	if (dir.empty())
+		return {};
+	char dev_name[256] = {0};
+	char drv_ver[128] = {0};
+	if (clGetDeviceInfo(device, CL_DEVICE_NAME, sizeof(dev_name) - 1, dev_name, nullptr) != CL_SUCCESS ||
+	    clGetDeviceInfo(device, CL_DRIVER_VERSION, sizeof(drv_ver) - 1, drv_ver, nullptr) != CL_SUCCESS)
+		return {};
+	secp256k1::SHA256 h;
+	h.update(OPENCL_FUSED_KERNEL_SOURCE, strlen(OPENCL_FUSED_KERNEL_SOURCE));
+	h.update("\0", 1);
+	h.update(kOclBuildOptions, strlen(kOclBuildOptions));
+	h.update("\0", 1);
+	h.update(dev_name, strlen(dev_name));
+	h.update("\0", 1);
+	h.update(drv_ver, strlen(drv_ver));
+	auto digest = h.finalize();
+	char hex[33];
+	for (int i = 0; i < 16; i++)
+		snprintf(hex + i * 2, 3, "%02x", digest[i]);
+	return dir + "/ufsecp_opencl_" + hex + ".bin";
+}
+
+static cl_program TryLoadCachedProgram(cl_context ctx, cl_device_id device, const std::string &path) {
+	FILE *f = fopen(path.c_str(), "rb");
+	if (!f)
+		return nullptr;
+	std::vector<unsigned char> data;
+	unsigned char buf[65536];
+	size_t n;
+	while ((n = fread(buf, 1, sizeof(buf), f)) > 0)
+		data.insert(data.end(), buf, buf + n);
+	fclose(f);
+	if (data.empty())
+		return nullptr;
+	// A file exists (this is not a cold start): from here, any failure is a
+	// rejected/stale binary worth logging, since it means paying the full
+	// source compile that the cache was meant to avoid.
+	const unsigned char *bin = data.data();
+	size_t len = data.size();
+	cl_int binary_status = CL_SUCCESS;
+	cl_int err = CL_SUCCESS;
+	cl_program prog = clCreateProgramWithBinary(ctx, 1, &device, &len, &bin, &binary_status, &err);
+	if (!prog || err != CL_SUCCESS || binary_status != CL_SUCCESS ||
+	    clBuildProgram(prog, 1, &device, "", nullptr, nullptr) != CL_SUCCESS) {
+		fprintf(stderr, "[OpenCL] Cached program binary rejected, recompiling from source\n");
+		if (prog)
+			clReleaseProgram(prog);
+		return nullptr;
+	}
+	return prog;
+}
+
+static void SaveProgramBinary(cl_program prog, const std::string &path) {
+	size_t size = 0;
+	if (clGetProgramInfo(prog, CL_PROGRAM_BINARY_SIZES, sizeof(size), &size, nullptr) != CL_SUCCESS || size == 0)
+		return;
+	std::vector<unsigned char> data(size);
+	unsigned char *ptr = data.data();
+	if (clGetProgramInfo(prog, CL_PROGRAM_BINARIES, sizeof(ptr), &ptr, nullptr) != CL_SUCCESS)
+		return;
+	std::error_code ec;
+	std::filesystem::path dest(path);
+	std::filesystem::create_directories(dest.parent_path(), ec);
+	// Per-process temp name so concurrent first-run writers cannot truncate
+	// each other's file; the rename into place is atomic.
+	std::filesystem::path tmp = dest;
+	tmp += "." + std::to_string(static_cast<long>(UFSECP_GETPID())) + ".tmp";
+	FILE *f = fopen(tmp.string().c_str(), "wb");
+	if (!f) {
+		fprintf(stderr, "[OpenCL] Could not write program binary cache to %s\n", tmp.string().c_str());
+		return;
+	}
+	size_t written = fwrite(data.data(), 1, data.size(), f);
+	fclose(f);
+	if (written != data.size()) {
+		fprintf(stderr, "[OpenCL] Short write saving program binary cache; the next start will recompile\n");
+		std::filesystem::remove(tmp, ec);
+		return;
+	}
+	std::filesystem::rename(tmp, dest, ec);
+	if (ec) {
+		fprintf(stderr, "[OpenCL] Could not commit program binary cache; the next start will recompile\n");
+		std::filesystem::remove(tmp, ec);
+	}
+}
+
+// Create the fused/LUT/full-pipeline kernels from g_fused_program, setting the
+// g_use_* capability flags. Shared by the binary-cache and source-compile paths.
+static void CreateFusedKernels() {
+	cl_int err;
+	g_fused_kernel = clCreateKernel(g_fused_program, "bip352_fused_kernel", &err);
+	if (err == CL_SUCCESS) {
+		g_use_fused = true;
+		fprintf(stderr, "[OpenCL] Fused BIP-352 kernel available\n");
+	}
+
+	cl_int lut_err;
+	g_lut_base_kernel = clCreateKernel(g_fused_program, "compute_lut_base_points", &lut_err);
+	if (lut_err == CL_SUCCESS)
+		g_lut_build_kernel = clCreateKernel(g_fused_program, "gen_lut_build_affine_kernel", &lut_err);
+	if (lut_err == CL_SUCCESS)
+		g_lut_convert_kernel = clCreateKernel(g_fused_program, "gen_lut_convert_zinv_kernel", &lut_err);
+	if (lut_err == CL_SUCCESS)
+		g_fused_kernel_lut = clCreateKernel(g_fused_program, "bip352_fused_kernel_lut", &lut_err);
+	g_use_lut = (lut_err == CL_SUCCESS);
+	if (g_use_lut)
+		fprintf(stderr, "[OpenCL] LUT kernels available\n");
+
+	// Full pipeline kernels
+	cl_int fp_err;
+	g_full_pass1_kernel = clCreateKernel(g_fused_program, "bip352_full_pass1", &fp_err);
+	if (fp_err == CL_SUCCESS)
+		g_batch_inv_match_kernel = clCreateKernel(g_fused_program, "bip352_batch_inv_match", &fp_err);
+	g_use_full = (fp_err == CL_SUCCESS && g_use_lut);
+	if (g_use_full)
+		fprintf(stderr, "[OpenCL] Full pipeline kernels available\n");
+}
+
+// Undo CreateFusedKernels after a cached binary turned out unusable, so the
+// source-compile path starts from a clean slate.
+static void ReleaseFusedKernels() {
+	for (cl_kernel *k : {&g_fused_kernel, &g_fused_kernel_lut, &g_lut_base_kernel, &g_lut_build_kernel,
+	                     &g_lut_convert_kernel, &g_full_pass1_kernel, &g_batch_inv_match_kernel}) {
+		if (*k) {
+			clReleaseKernel(*k);
+			*k = nullptr;
+		}
+	}
+	g_use_fused = false;
+	g_use_lut = false;
+	g_use_full = false;
+}
 
 // ============================================================================
 // Generator LUT construction
@@ -244,52 +442,46 @@ int UfsecpOclDetect(int *num_gpus) {
 				clGetCommandQueueInfo(queue, CL_QUEUE_DEVICE, sizeof(device), &device, nullptr);
 
 				if (device) {
-					const char *src = OPENCL_FUSED_KERNEL_SOURCE;
-					size_t src_len = strlen(src);
-					cl_int err;
-					g_fused_program = clCreateProgramWithSource(ctx, 1, &src, &src_len, &err);
-					if (err == CL_SUCCESS) {
-						err = clBuildProgram(g_fused_program, 1, &device,
-						                     "-cl-std=CL1.2 -cl-fast-relaxed-math -cl-mad-enable", nullptr, nullptr);
-						if (err == CL_SUCCESS) {
-							g_fused_kernel = clCreateKernel(g_fused_program, "bip352_fused_kernel", &err);
-							if (err == CL_SUCCESS) {
-								g_use_fused = true;
-								fprintf(stderr, "[OpenCL] Fused BIP-352 kernel available\n");
+					const std::string cache_path = OclBinaryCachePath(device);
+
+					// Binary cache attempt — best-effort. A cached binary that
+					// builds but cannot produce the fused kernel is discarded
+					// and the source path runs as if there were no cache.
+					if (!cache_path.empty()) {
+						g_fused_program = TryLoadCachedProgram(ctx, device, cache_path);
+						if (g_fused_program) {
+							CreateFusedKernels();
+							if (g_use_fused) {
+								fprintf(stderr, "[OpenCL] Fused kernel loaded from binary cache\n");
+							} else {
+								ReleaseFusedKernels();
+								clReleaseProgram(g_fused_program);
+								g_fused_program = nullptr;
 							}
+						}
+					}
 
-							cl_int lut_err;
-							g_lut_base_kernel = clCreateKernel(g_fused_program, "compute_lut_base_points", &lut_err);
-							if (lut_err == CL_SUCCESS)
-								g_lut_build_kernel =
-								    clCreateKernel(g_fused_program, "gen_lut_build_affine_kernel", &lut_err);
-							if (lut_err == CL_SUCCESS)
-								g_lut_convert_kernel =
-								    clCreateKernel(g_fused_program, "gen_lut_convert_zinv_kernel", &lut_err);
-							if (lut_err == CL_SUCCESS)
-								g_fused_kernel_lut =
-								    clCreateKernel(g_fused_program, "bip352_fused_kernel_lut", &lut_err);
-							g_use_lut = (lut_err == CL_SUCCESS);
-							if (g_use_lut)
-								fprintf(stderr, "[OpenCL] LUT kernels available\n");
-
-							// Full pipeline kernels
-							cl_int fp_err;
-							g_full_pass1_kernel = clCreateKernel(g_fused_program, "bip352_full_pass1", &fp_err);
-							if (fp_err == CL_SUCCESS)
-								g_batch_inv_match_kernel =
-								    clCreateKernel(g_fused_program, "bip352_batch_inv_match", &fp_err);
-							g_use_full = (fp_err == CL_SUCCESS && g_use_lut);
-							if (g_use_full)
-								fprintf(stderr, "[OpenCL] Full pipeline kernels available\n");
-						} else {
-							size_t log_size = 0;
-							clGetProgramBuildInfo(g_fused_program, device, CL_PROGRAM_BUILD_LOG, 0, nullptr, &log_size);
-							if (log_size > 1) {
-								std::vector<char> log(log_size);
-								clGetProgramBuildInfo(g_fused_program, device, CL_PROGRAM_BUILD_LOG, log_size,
-								                      log.data(), nullptr);
-								fprintf(stderr, "[OpenCL] Fused kernel build failed:\n%s\n", log.data());
+					if (!g_use_fused) {
+						const char *src = OPENCL_FUSED_KERNEL_SOURCE;
+						size_t src_len = strlen(src);
+						cl_int err;
+						g_fused_program = clCreateProgramWithSource(ctx, 1, &src, &src_len, &err);
+						if (err == CL_SUCCESS) {
+							err = clBuildProgram(g_fused_program, 1, &device, kOclBuildOptions, nullptr, nullptr);
+							if (err == CL_SUCCESS) {
+								CreateFusedKernels();
+								if (g_use_fused && !cache_path.empty())
+									SaveProgramBinary(g_fused_program, cache_path);
+							} else {
+								size_t log_size = 0;
+								clGetProgramBuildInfo(g_fused_program, device, CL_PROGRAM_BUILD_LOG, 0, nullptr,
+								                      &log_size);
+								if (log_size > 1) {
+									std::vector<char> log(log_size);
+									clGetProgramBuildInfo(g_fused_program, device, CL_PROGRAM_BUILD_LOG, log_size,
+									                      log.data(), nullptr);
+									fprintf(stderr, "[OpenCL] Fused kernel build failed:\n%s\n", log.data());
+								}
 							}
 						}
 					}

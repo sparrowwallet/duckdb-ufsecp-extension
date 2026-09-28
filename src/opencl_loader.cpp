@@ -35,6 +35,9 @@ static cl_int (*r_clEnqueueWriteBuffer)(cl_command_queue, cl_mem, cl_bool, size_
                                         const cl_event *, cl_event *) = nullptr;
 static cl_program (*r_clCreateProgramWithSource)(cl_context, cl_uint, const char **, const size_t *,
                                                  cl_int *) = nullptr;
+static cl_program (*r_clCreateProgramWithBinary)(cl_context, cl_uint, const cl_device_id *, const size_t *,
+                                                 const unsigned char **, cl_int *, cl_int *) = nullptr;
+static cl_int (*r_clGetProgramInfo)(cl_program, cl_program_info, size_t, void *, size_t *) = nullptr;
 static cl_int (*r_clBuildProgram)(cl_program, cl_uint, const cl_device_id *, const char *,
                                   void(CL_CALLBACK *)(cl_program, void *), void *) = nullptr;
 static cl_int (*r_clReleaseProgram)(cl_program) = nullptr;
@@ -93,6 +96,8 @@ extern "C" bool opencl_loader_init(void) {
 	r_clEnqueueReadBuffer = LOAD_SYM(handle, clEnqueueReadBuffer);
 	r_clEnqueueWriteBuffer = LOAD_SYM(handle, clEnqueueWriteBuffer);
 	r_clCreateProgramWithSource = LOAD_SYM(handle, clCreateProgramWithSource);
+	r_clCreateProgramWithBinary = LOAD_SYM(handle, clCreateProgramWithBinary);
+	r_clGetProgramInfo = LOAD_SYM(handle, clGetProgramInfo);
 	r_clBuildProgram = LOAD_SYM(handle, clBuildProgram);
 	r_clReleaseProgram = LOAD_SYM(handle, clReleaseProgram);
 	r_clGetProgramBuildInfo = LOAD_SYM(handle, clGetProgramBuildInfo);
@@ -216,6 +221,26 @@ CL_API_ENTRY cl_program CL_API_CALL clCreateProgramWithSource(cl_context context
 	if (errcode_ret)
 		*errcode_ret = CL_INVALID_CONTEXT;
 	return nullptr;
+}
+
+CL_API_ENTRY cl_program CL_API_CALL clCreateProgramWithBinary(cl_context context, cl_uint num_devices,
+                                                              const cl_device_id *device_list, const size_t *lengths,
+                                                              const unsigned char **binaries, cl_int *binary_status,
+                                                              cl_int *errcode_ret) CL_API_SUFFIX__VERSION_1_0 {
+	if (r_clCreateProgramWithBinary)
+		return r_clCreateProgramWithBinary(context, num_devices, device_list, lengths, binaries, binary_status,
+		                                   errcode_ret);
+	if (errcode_ret)
+		*errcode_ret = CL_INVALID_CONTEXT;
+	return nullptr;
+}
+
+CL_API_ENTRY cl_int CL_API_CALL clGetProgramInfo(cl_program program, cl_program_info param_name,
+                                                 size_t param_value_size, void *param_value,
+                                                 size_t *param_value_size_ret) CL_API_SUFFIX__VERSION_1_0 {
+	return r_clGetProgramInfo
+	           ? r_clGetProgramInfo(program, param_name, param_value_size, param_value, param_value_size_ret)
+	           : CL_INVALID_PROGRAM;
 }
 
 CL_API_ENTRY cl_int CL_API_CALL clBuildProgram(cl_program program, cl_uint num_devices, const cl_device_id *device_list,
