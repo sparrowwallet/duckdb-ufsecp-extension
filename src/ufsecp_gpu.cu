@@ -22,6 +22,7 @@
 #include "ecdsa.cuh"
 #include "affine_add.cuh"
 #include "batch_inversion.cuh"
+#include "ufsecp_gpu_limits.hpp"
 
 using namespace secp256k1::cuda;
 
@@ -56,7 +57,7 @@ struct BIP352ScanKeyWnaf {
 // 1092 bytes, well under the 4 KB kernel-parameter limit on sm_70+.
 // ============================================================================
 
-static constexpr int MAX_LABEL_KEYS = 16;
+static constexpr int MAX_LABEL_KEYS = UFSECP_GPU_MAX_LABEL_KEYS;
 
 struct BIP352SpendKeys {
     AffinePoint base;                    // spend_public_key (affine x,y)

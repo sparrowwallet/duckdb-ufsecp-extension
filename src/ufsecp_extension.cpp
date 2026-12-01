@@ -1,6 +1,7 @@
 #define DUCKDB_EXTENSION_MAIN
 
 #include "ufsecp_extension.hpp"
+#include "ufsecp_gpu_limits.hpp"
 #include "duckdb.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/function/scalar_function.hpp"
@@ -884,13 +885,24 @@ static unique_ptr<FunctionData> UfsecpScanBind(ClientContext &context, TableFunc
 	// Resolve backend
 #ifdef UFSECP_GPU_ENABLED
 	EnsureGpuDetected();
+	bool labels_fit_gpu = label_keys.size() <= static_cast<idx_t>(UFSECP_GPU_MAX_LABEL_KEYS);
 	if (bind_data->backend == "gpu") {
 		if (g_gpu_backend == GpuBackend::NONE) {
 			throw InvalidInputException("backend='gpu' requested but no GPU detected");
 		}
+		if (!labels_fit_gpu) {
+			throw InvalidInputException("backend='gpu' supports at most %d label keys, got %llu",
+			                            UFSECP_GPU_MAX_LABEL_KEYS, label_keys.size());
+		}
 		bind_data->use_gpu = true;
 	} else if (bind_data->backend == "auto") {
 		bind_data->use_gpu = (g_gpu_backend != GpuBackend::NONE);
+		if (bind_data->use_gpu && !labels_fit_gpu) {
+			// The GPU kernels would not check label keys above the limit
+			fprintf(stderr, "[GPU] %llu label keys exceed the GPU limit of %d, falling back to CPU\n",
+			        static_cast<unsigned long long>(label_keys.size()), UFSECP_GPU_MAX_LABEL_KEYS);
+			bind_data->use_gpu = false;
+		}
 	} else {
 		bind_data->use_gpu = false;
 	}

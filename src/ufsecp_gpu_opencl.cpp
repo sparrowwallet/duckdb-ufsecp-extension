@@ -4,6 +4,7 @@
 
 #include "secp256k1_opencl.hpp"
 #include "opencl_loader.h"
+#include "ufsecp_gpu_limits.hpp"
 #include <secp256k1/tagged_hash.hpp>
 #include <secp256k1/sha256.hpp>
 #include <CL/cl.h>
@@ -560,13 +561,13 @@ void *UfsecpOclLaunchBatchFull(const uint8_t *tweak_data, const int64_t *output_
 	// do not race on a shared global).
 	// BIP352SpendKeys: base(64) + labels[16](1024) + num_labels(1) + pad(3) = 1092
 	{
-		static constexpr size_t SPEND_SIZE = 64 + 16 * 64 + 4;
+		static constexpr size_t SPEND_SIZE = 64 + UFSECP_GPU_MAX_LABEL_KEYS * 64 + 4;
 		uint8_t spend_data[SPEND_SIZE] = {};
 		std::memcpy(spend_data, spend_xy, 64);
-		int n = (num_labels > 16) ? 16 : num_labels;
+		int n = (num_labels > UFSECP_GPU_MAX_LABEL_KEYS) ? UFSECP_GPU_MAX_LABEL_KEYS : num_labels;
 		if (label_keys_xy && n > 0)
 			std::memcpy(spend_data + 64, label_keys_xy, (size_t)n * 64);
-		spend_data[64 + 16 * 64] = (uint8_t)n;
+		spend_data[64 + UFSECP_GPU_MAX_LABEL_KEYS * 64] = (uint8_t)n;
 		state->spend_buf =
 		    clCreateBuffer(ctx_cl, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, SPEND_SIZE, spend_data, &err);
 		if (err != CL_SUCCESS)
