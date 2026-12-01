@@ -91,8 +91,8 @@ Scans a table of transactions for BIP-352 Silent Payments matches.
   - `outputs` (BIGINT[]): Array of output prefix values (first 8 bytes of x-coordinates as big-endian integers)
 - `scan_private_key` (BLOB): 32-byte scan private key (little-endian)
 - `spend_public_key` (BLOB): 64-byte uncompressed spend public key (32-byte x || 32-byte y, little-endian)
-- `label_keys` (LIST[BLOB]): Array of 64-byte uncompressed label public keys (can be empty)
-- `backend` (VARCHAR, optional): `'cpu'`, `'gpu'`, or `'auto'` (default: `'auto'`)
+- `label_keys` (LIST[BLOB]): Array of 64-byte uncompressed label public keys (can be empty). The GPU backends support at most 16, see `backend`
+- `backend` (VARCHAR, optional): `'cpu'`, `'gpu'`, or `'auto'` (default: `'auto'`). With more than 16 label keys, `'auto'` logs a warning and uses the CPU, and `'gpu'` is an error
 - `batch_size` (INTEGER, optional): Rows per processing batch (default: 300000)
 - `total_rows` (BIGINT, optional): Expected number of input rows the scan will consume. When provided, `ufsecp_progress` reports `received / total_rows` for smooth per-chunk progress. When omitted (or 0), progress falls back to `processed / received`, which advances in `batch_size` increments. Pass `SELECT COUNT(*) FROM <same input>` (with the same `WHERE` filter the scan uses) to keep numerator and denominator aligned.
 

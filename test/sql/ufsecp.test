@@ -176,21 +176,25 @@ FROM (VALUES (1), (255), (256), (257), (300), (512), (10002)) lengths(len), rang
 WHERE pos < 3 OR len = 300
 ORDER BY len, pos;
 
-# Rows with no outputs
+# Rows with no outputs, followed by a match-first row for the same reason
 statement ok
 INSERT INTO output_length_test
 SELECT txid, 0, tweak_key, unnest([[]::BIGINT[], NULL]) FROM output_length_test WHERE height = 10;
 
+statement ok
+INSERT INTO output_length_test SELECT * FROM output_length_test WHERE height = 11;
+
 query III
 SELECT COUNT(*), MIN(len(outputs)), MAX(len(outputs)) FROM output_length_test WHERE height > 0 AND len(outputs) = height // 10;
 ----
-23	1	10002
+24	1	10002
 
 foreach backend cpu auto {UFSECP_TEST_BACKEND}
 
 query I
 SELECT height FROM ufsecp_scan((SELECT txid, height, tweak_key, outputs FROM output_length_test), BLOB '\x2c\x1f\x0c\xb9\x4d\xb3\x94\x65\x22\xcc\x14\x87\x25\x65\x35\xdd\x33\xa1\xf9\x11\x94\x6b\xaf\xf8\x17\xa7\x28\x80\x06\x4e\x69\x0f', BLOB '\x36\xcf\x8f\xcd\x4d\x48\x90\xab\x6c\x10\x83\xae\xb5\xb5\x0c\x26\x0c\x20\xac\xda\x78\x39\x12\x0e\x35\x75\x83\x6f\x6d\x85\xc9\x5c\xe0\xd7\x05\xe3\x1f\xf9\xfd\xcc\xe6\x7a\x8f\x35\x98\x87\x1c\x6d\xfb\xe6\xbc\xde\x8a\x51\xcb\x7b\x48\xb0\xf9\x5b\xe0\xea\x94\xde', CAST([] AS BLOB[]), backend := '${backend}') ORDER BY height;
 ----
+11
 11
 12
 2551
