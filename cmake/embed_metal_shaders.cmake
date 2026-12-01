@@ -735,7 +735,7 @@ kernel void bip352_batch_inv_match(
     constant const BIP352SpendKeys &spend   [[buffer(3)]],
     device const long *output_prefixes      [[buffer(4)]],
     device const uint *output_offsets       [[buffer(5)]],
-    device const uchar *output_lengths      [[buffer(6)]],
+    device const uint *output_lengths       [[buffer(6)]],
     device uchar *match_flags               [[buffer(7)]],
     constant uint &count                    [[buffer(8)]],
     uint tid [[thread_position_in_threadgroup]],

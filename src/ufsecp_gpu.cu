@@ -354,7 +354,7 @@ struct UfsecpGpuBatchState {
     // Full pipeline buffers
     int64_t* d_output_prefixes;
     uint32_t* d_output_offsets;
-    uint8_t* d_output_lengths;
+    uint32_t* d_output_lengths;
     uint8_t* d_match_flags;
     FieldElement* d_cand_x;     // candidate.x (base spend key)
     FieldElement* d_cand_z;     // candidate.z → batch inverted in-place
@@ -533,7 +533,7 @@ __global__ __launch_bounds__(256, 4) void BIP352BatchInvMatchKernel(
     const JacobianPoint* __restrict__ output_pts,
     const int64_t* __restrict__ output_prefixes,
     const uint32_t* __restrict__ output_offsets,
-    const uint8_t* __restrict__ output_lengths,
+    const uint32_t* __restrict__ output_lengths,
     uint8_t* __restrict__ match_flags,
     BIP352SpendKeys spend_keys,             // per-batch (by value)
     uint32_t count)
@@ -552,7 +552,7 @@ __global__ __launch_bounds__(256, 4) void BIP352BatchInvMatchKernel(
     if (valid_in_block > (int)blockDim.x) valid_in_block = (int)blockDim.x;
 
     uint32_t off = 0;
-    uint8_t len = 0;
+    uint32_t len = 0;
     bool found = false;
 
     if (valid) {
@@ -571,7 +571,7 @@ __global__ __launch_bounds__(256, 4) void BIP352BatchInvMatchKernel(
 
         if (valid) {
             int64_t pfx = extract_prefix(cand_x[idx], z_inv);
-            for (uint8_t j = 0; j < len && !found; j++)
+            for (uint32_t j = 0; j < len && !found; j++)
                 if (output_prefixes[off + j] == pfx) found = true;
         }
     }
@@ -596,7 +596,7 @@ __global__ __launch_bounds__(256, 4) void BIP352BatchInvMatchKernel(
 
             if (valid && !found) {
                 int64_t label_pfx = extract_prefix(label_x, label_z_inv);
-                for (uint8_t j = 0; j < len && !found; j++)
+                for (uint32_t j = 0; j < len && !found; j++)
                     if (output_prefixes[off + j] == label_pfx) found = true;
             }
         }
@@ -747,7 +747,7 @@ void* UfsecpCudaLaunchBatchFull(
     const uint8_t* tweak_data,
     const int64_t* output_prefixes, uint32_t total_outputs,
     const uint32_t* output_offsets,
-    const uint8_t* output_lengths,
+    const uint32_t* output_lengths,
     uint32_t count, int device_id,
     const void* precomp,
     const uint8_t* spend_xy, int num_labels,
@@ -793,7 +793,7 @@ void* UfsecpCudaLaunchBatchFull(
     err = cudaMalloc(&state->d_output_offsets, (size_t)count * sizeof(uint32_t));
     if (err != cudaSuccess) goto fail;
 
-    err = cudaMalloc(&state->d_output_lengths, (size_t)count);
+    err = cudaMalloc(&state->d_output_lengths, (size_t)count * sizeof(uint32_t));
     if (err != cudaSuccess) goto fail;
 
     err = cudaMalloc(&state->d_match_flags, (size_t)count);
@@ -819,7 +819,7 @@ void* UfsecpCudaLaunchBatchFull(
                     (size_t)count * sizeof(uint32_t),
                     cudaMemcpyHostToDevice, state->stream);
     cudaMemcpyAsync(state->d_output_lengths, output_lengths,
-                    (size_t)count,
+                    (size_t)count * sizeof(uint32_t),
                     cudaMemcpyHostToDevice, state->stream);
 
     return state;

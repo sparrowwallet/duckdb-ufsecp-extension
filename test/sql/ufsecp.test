@@ -152,3 +152,60 @@ query I
 SELECT COUNT(*) FROM ufsecp_scan((SELECT txid, height, tweak_key, outputs FROM very_large_test), BLOB '\xfd\x78\x3c\x7f\x0c\x5c\xf3\xe8\x0a\xd7\x80\x7d\xc4\xdd\x41\xc7\x45\x3e\x00\x7f\x7a\x93\x12\x39\xaa\x2c\xe9\x76\x74\x92\x78\x02', BLOB '\x98\x17\xf8\x16\x5b\x81\xf2\x59\xd9\x28\xce\x2d\xdb\xfc\x9b\x02\x07\x0b\x87\xce\x95\x62\xa0\x55\xac\xbb\xdc\xf9\x7e\x66\xbe\x79\xb8\xd4\x10\xfb\x8f\xd0\x47\x9c\x19\x54\x85\xa6\x48\xb4\x17\xfd\xa8\x08\x11\x0e\xfc\xfb\xa4\x5d\x65\xc4\xa3\x26\x77\xda\x3a\x48', CAST([] AS BLOB[]), batch_size := 50000);
 ----
 200000
+
+# Test rows around and above 256 outputs (output counts must not be narrowed to 8 bits on the GPU path).
+# All rows use the BIP-352 test vector tweak key, padded with small integers that never match.
+# height = number of outputs * 10 + position of the match: 0 = no match, 1 = first, 2 = last, 3 = index 43, 4 = index 44
+# Each no-match row directly precedes a match-first row, so reading past a row's outputs is also detected.
+# The explicit GPU backend is tested with: unittest --test-env "[{env_name: UFSECP_TEST_BACKEND, env_value: gpu}]"
+test-env UFSECP_TEST_BACKEND auto
+
+statement ok
+CREATE TABLE output_length_test AS
+SELECT
+    BLOB '\x00\x01\x02\x04' AS txid,
+    (len * 10 + pos)::INTEGER AS height,
+    BLOB '\x04\x00\x96\xdb\x61\x23\x90\xee\x6c\xef\x52\x1e\x78\x4c\x89\x7c\x44\x6a\x26\xce\xa8\xe2\x88\x19\x96\x2e\x53\x16\xc2\x53\xc2\x4a\x50\x1e\x53\xf7\x10\x71\x16\x2a\xfa\xb5\x59\x95\x40\x64\xf0\xcc\xb7\xa6\x77\x9c\x23\xb3\x05\x59\x7b\x63\x35\x82\x9c\xc1\xf5\xb7' AS tweak_key,
+    (CASE pos
+        WHEN 0 THEN range(len)
+        WHEN 1 THEN list_concat([4512552348537027144], range(len - 1))
+        WHEN 2 THEN list_concat(range(len - 1), [4512552348537027144])
+        ELSE list_concat(range(40 + pos), [4512552348537027144], range(len - 41 - pos))
+    END)::BIGINT[] AS outputs
+FROM (VALUES (1), (255), (256), (257), (300), (512), (10002)) lengths(len), range(5) positions(pos)
+WHERE pos < 3 OR len = 300
+ORDER BY len, pos;
+
+# Rows with no outputs
+statement ok
+INSERT INTO output_length_test
+SELECT txid, 0, tweak_key, unnest([[]::BIGINT[], NULL]) FROM output_length_test WHERE height = 10;
+
+query III
+SELECT COUNT(*), MIN(len(outputs)), MAX(len(outputs)) FROM output_length_test WHERE height > 0 AND len(outputs) = height // 10;
+----
+23	1	10002
+
+foreach backend cpu auto {UFSECP_TEST_BACKEND}
+
+query I
+SELECT height FROM ufsecp_scan((SELECT txid, height, tweak_key, outputs FROM output_length_test), BLOB '\x2c\x1f\x0c\xb9\x4d\xb3\x94\x65\x22\xcc\x14\x87\x25\x65\x35\xdd\x33\xa1\xf9\x11\x94\x6b\xaf\xf8\x17\xa7\x28\x80\x06\x4e\x69\x0f', BLOB '\x36\xcf\x8f\xcd\x4d\x48\x90\xab\x6c\x10\x83\xae\xb5\xb5\x0c\x26\x0c\x20\xac\xda\x78\x39\x12\x0e\x35\x75\x83\x6f\x6d\x85\xc9\x5c\xe0\xd7\x05\xe3\x1f\xf9\xfd\xcc\xe6\x7a\x8f\x35\x98\x87\x1c\x6d\xfb\xe6\xbc\xde\x8a\x51\xcb\x7b\x48\xb0\xf9\x5b\xe0\xea\x94\xde', CAST([] AS BLOB[]), backend := '${backend}') ORDER BY height;
+----
+11
+12
+2551
+2552
+2561
+2562
+2571
+2572
+3001
+3002
+3003
+3004
+5121
+5122
+100021
+100022
+
+endloop

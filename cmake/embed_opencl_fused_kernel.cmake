@@ -472,7 +472,7 @@ __kernel void bip352_batch_inv_match(
     __constant const BIP352SpendKeys *spend,
     __global const long *output_prefixes,
     __global const uint *output_offsets,
-    __global const uchar *output_lengths,
+    __global const uint *output_lengths,
     __global uchar *match_flags,
     __local FieldElement *shared_mem,
     const uint count)
@@ -488,7 +488,7 @@ __kernel void bip352_batch_inv_match(
     __local FieldElement *R = shared_mem + get_local_size(0);
 
     uint off = 0;
-    uchar len = 0;
+    uint len = 0;
     int found = 0;
 
     if (valid) {
@@ -508,7 +508,7 @@ __kernel void bip352_batch_inv_match(
         if (valid) {
             FieldElement cx = cand_x[gid];
             long pfx = ocl_extract_prefix(&cx, &z_inv);
-            for (uchar j = 0; j < len && !found; j++)
+            for (uint j = 0; j < len && !found; j++)
                 if (output_prefixes[off + j] == pfx) found = 1;
         }
     }
@@ -533,7 +533,7 @@ __kernel void bip352_batch_inv_match(
 
         if (valid && !found) {
             long label_pfx = ocl_extract_prefix(&label_x, &label_z_inv);
-            for (uchar j = 0; j < len && !found; j++)
+            for (uint j = 0; j < len && !found; j++)
                 if (output_prefixes[off + j] == label_pfx) found = 1;
         }
     }

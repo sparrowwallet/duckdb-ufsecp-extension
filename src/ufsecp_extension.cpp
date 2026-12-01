@@ -53,7 +53,7 @@ static std::unordered_map<std::string, std::shared_ptr<ScanProgress>> g_progress
 extern "C" {
 int UfsecpCudaDetect(int *num_gpus);
 void *UfsecpCudaLaunchBatchFull(const uint8_t *tweak_data, const int64_t *output_prefixes, uint32_t total_outputs,
-                                const uint32_t *output_offsets, const uint8_t *output_lengths, uint32_t count,
+                                const uint32_t *output_offsets, const uint32_t *output_lengths, uint32_t count,
                                 int device_id, const void *precomp, const uint8_t *spend_xy, int num_labels,
                                 const uint8_t *label_keys_xy);
 int UfsecpCudaRunKernelsFull(void *state_handle, uint8_t *match_flags, uint32_t count);
@@ -68,7 +68,7 @@ extern "C" {
 int UfsecpOclDetect(int *num_gpus);
 void UfsecpOclEnsureReady();
 void *UfsecpOclLaunchBatchFull(const uint8_t *tweak_data, const int64_t *output_prefixes, uint32_t total_outputs,
-                               const uint32_t *output_offsets, const uint8_t *output_lengths, uint32_t count,
+                               const uint32_t *output_offsets, const uint32_t *output_lengths, uint32_t count,
                                int device_id, const void *precomp, const uint8_t *spend_xy, int num_labels,
                                const uint8_t *label_keys_xy);
 int UfsecpOclRunKernelsFull(void *state_handle, uint8_t *match_flags, uint32_t count);
@@ -83,7 +83,7 @@ extern "C" {
 int UfsecpMetalDetect(int *num_gpus);
 void UfsecpMetalEnsureReady();
 void *UfsecpMetalLaunchBatchFull(const uint8_t *tweak_data, const int64_t *output_prefixes, uint32_t total_outputs,
-                                 const uint32_t *output_offsets, const uint8_t *output_lengths, uint32_t count,
+                                 const uint32_t *output_offsets, const uint32_t *output_lengths, uint32_t count,
                                  int device_id, const void *precomp, const uint8_t *spend_xy, int num_labels,
                                  const uint8_t *label_keys_xy);
 int UfsecpMetalRunKernelsFull(void *state_handle, uint8_t *match_flags, uint32_t count);
@@ -119,7 +119,7 @@ static std::mutex g_gpu_init_mutex;
 // state is built eagerly via EnsureReady (called once per Bind, before any
 // worker thread runs).
 static void (*g_gpu_ensure_ready)() = nullptr;
-static void *(*g_gpu_launch_full)(const uint8_t *, const int64_t *, uint32_t, const uint32_t *, const uint8_t *,
+static void *(*g_gpu_launch_full)(const uint8_t *, const int64_t *, uint32_t, const uint32_t *, const uint32_t *,
                                   uint32_t, int, const void *, const uint8_t *, int, const uint8_t *) = nullptr;
 static int (*g_gpu_run_full)(void *, uint8_t *, uint32_t) = nullptr;
 
@@ -630,10 +630,10 @@ static void ProcessBatchGpu(UfsecpScanLocalState &local_state, const UfsecpScanB
 	if (g_gpu_launch_full) {
 		// Marshal output offsets and lengths
 		std::vector<uint32_t> output_offsets(N);
-		std::vector<uint8_t> output_lengths(N);
+		std::vector<uint32_t> output_lengths(N);
 		for (idx_t i = 0; i < N; i++) {
 			output_offsets[i] = static_cast<uint32_t>(local_state.accumulated_output_offsets[i]);
-			output_lengths[i] = static_cast<uint8_t>(local_state.accumulated_output_lengths[i]);
+			output_lengths[i] = static_cast<uint32_t>(local_state.accumulated_output_lengths[i]);
 		}
 		uint32_t total_outputs = static_cast<uint32_t>(local_state.accumulated_outputs.size());
 

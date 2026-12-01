@@ -503,7 +503,7 @@ void UfsecpMetalEnsureReady() {
 
 void *UfsecpMetalLaunchBatchFull(
     const uint8_t *tweak_data, const int64_t *output_prefixes, uint32_t total_outputs,
-    const uint32_t *output_offsets, const uint8_t *output_lengths,
+    const uint32_t *output_offsets, const uint32_t *output_lengths,
     uint32_t count, int device_id, const void *precomp,
     const uint8_t *spend_xy, int num_labels, const uint8_t *label_keys_xy) {
     (void)device_id;
@@ -540,13 +540,14 @@ void *UfsecpMetalLaunchBatchFull(
         (size_t)total_outputs * sizeof(int64_t));
     state->output_offsets_buf = g_runtime->alloc_buffer(
         (size_t)count * sizeof(uint32_t));
-    state->output_lengths_buf = g_runtime->alloc_buffer((size_t)count);
+    state->output_lengths_buf = g_runtime->alloc_buffer(
+        (size_t)count * sizeof(uint32_t));
     std::memcpy(state->output_prefixes_buf.contents(), output_prefixes,
                 (size_t)total_outputs * sizeof(int64_t));
     std::memcpy(state->output_offsets_buf.contents(), output_offsets,
                 (size_t)count * sizeof(uint32_t));
     std::memcpy(state->output_lengths_buf.contents(), output_lengths,
-                (size_t)count);
+                (size_t)count * sizeof(uint32_t));
 
     // Intermediate buffers
     state->cand_x_buf = g_runtime->alloc_buffer((size_t)count * FIELD_ELEMENT_SIZE);

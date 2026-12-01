@@ -526,7 +526,7 @@ void UfsecpOclEnsureReady() {
 
 // Full pipeline launch
 void *UfsecpOclLaunchBatchFull(const uint8_t *tweak_data, const int64_t *output_prefixes, uint32_t total_outputs,
-                               const uint32_t *output_offsets, const uint8_t *output_lengths, uint32_t count,
+                               const uint32_t *output_offsets, const uint32_t *output_lengths, uint32_t count,
                                int device_id, const void *precomp, const uint8_t *spend_xy, int num_labels,
                                const uint8_t *label_keys_xy) {
 	(void)device_id;
@@ -585,8 +585,9 @@ void *UfsecpOclLaunchBatchFull(const uint8_t *tweak_data, const int64_t *output_
 	if (err != CL_SUCCESS)
 		goto fail;
 
-	state->output_lengths_buf = clCreateBuffer(ctx_cl, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, (size_t)count,
-	                                           const_cast<uint8_t *>(output_lengths), &err);
+	state->output_lengths_buf =
+	    clCreateBuffer(ctx_cl, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, (size_t)count * sizeof(uint32_t),
+	                   const_cast<uint32_t *>(output_lengths), &err);
 	if (err != CL_SUCCESS)
 		goto fail;
 
