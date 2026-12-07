@@ -384,6 +384,10 @@ static void AccumulateInput(UfsecpScanLocalState &local_state, DataChunk &input)
 		    tweak_key_data.validity.RowIsValid(tweak_key_idx)) {
 			auto txid_str = txid_ptr[txid_idx];
 			auto tweak_key_str = tweak_key_ptr[tweak_key_idx];
+			if (tweak_key_str.GetSize() != UfsecpScanBindData::TWEAK_KEY_SIZE) {
+				throw InvalidInputException("tweak_key must be exactly 64 bytes, got %llu bytes",
+				                            tweak_key_str.GetSize());
+			}
 			local_state.accumulated_txids.push_back(std::string(txid_str.GetData(), txid_str.GetSize()));
 			local_state.accumulated_heights.push_back(height_ptr[height_idx]);
 			local_state.accumulated_tweak_keys.push_back(std::string(tweak_key_str.GetData(), tweak_key_str.GetSize()));
@@ -407,6 +411,15 @@ static void AccumulateInput(UfsecpScanLocalState &local_state, DataChunk &input)
 	}
 }
 
+static void ClearAccumulated(UfsecpScanLocalState &local_state) {
+	local_state.accumulated_txids.clear();
+	local_state.accumulated_heights.clear();
+	local_state.accumulated_tweak_keys.clear();
+	local_state.accumulated_outputs.clear();
+	local_state.accumulated_output_offsets.clear();
+	local_state.accumulated_output_lengths.clear();
+}
+
 // ============================================================================
 // ProcessBatch — BIP-352 Silent Payments scanning pipeline (Option C)
 // ============================================================================
@@ -427,6 +440,11 @@ static void ProcessBatch(UfsecpScanLocalState &local_state, const UfsecpScanBind
 	idx_t N = local_state.accumulated_txids.size();
 	if (N == 0)
 		return;
+	// A row without outputs cannot match, so a batch without any outputs has nothing to scan
+	if (local_state.accumulated_outputs.empty()) {
+		ClearAccumulated(local_state);
+		return;
+	}
 
 	// ================================================================
 	// Phase 1: Per-row EC operations (steps 1-4)
@@ -546,12 +564,7 @@ static void ProcessBatch(UfsecpScanLocalState &local_state, const UfsecpScanBind
 	}
 
 	// Clear accumulated input after processing
-	local_state.accumulated_txids.clear();
-	local_state.accumulated_heights.clear();
-	local_state.accumulated_tweak_keys.clear();
-	local_state.accumulated_outputs.clear();
-	local_state.accumulated_output_offsets.clear();
-	local_state.accumulated_output_lengths.clear();
+	ClearAccumulated(local_state);
 }
 
 // ============================================================================
@@ -598,6 +611,11 @@ static void ProcessBatchGpu(UfsecpScanLocalState &local_state, const UfsecpScanB
 	idx_t N = local_state.accumulated_txids.size();
 	if (N == 0)
 		return;
+	// A row without outputs cannot match, so a batch without any outputs has nothing to scan
+	if (local_state.accumulated_outputs.empty()) {
+		ClearAccumulated(local_state);
+		return;
+	}
 
 	const uint8_t *spend_xy = reinterpret_cast<const uint8_t *>(bind_data.spend_public_key_data.data());
 	int num_labels = (int)bind_data.labelled_spend_keys.size();
@@ -657,12 +675,7 @@ static void ProcessBatchGpu(UfsecpScanLocalState &local_state, const UfsecpScanB
 					}
 				}
 
-				local_state.accumulated_txids.clear();
-				local_state.accumulated_heights.clear();
-				local_state.accumulated_tweak_keys.clear();
-				local_state.accumulated_outputs.clear();
-				local_state.accumulated_output_offsets.clear();
-				local_state.accumulated_output_lengths.clear();
+				ClearAccumulated(local_state);
 				return;
 			}
 			fprintf(stderr, "[GPU] Full pipeline kernel failed (result=%d), falling back to legacy\n", result);
@@ -756,12 +769,7 @@ static void ProcessBatchGpu(UfsecpScanLocalState &local_state, const UfsecpScanB
 		}
 	}
 
-	local_state.accumulated_txids.clear();
-	local_state.accumulated_heights.clear();
-	local_state.accumulated_tweak_keys.clear();
-	local_state.accumulated_outputs.clear();
-	local_state.accumulated_output_offsets.clear();
-	local_state.accumulated_output_lengths.clear();
+	ClearAccumulated(local_state);
 }
 #endif
 
@@ -774,6 +782,22 @@ static unique_ptr<FunctionData> UfsecpScanBind(ClientContext &context, TableFunc
 	if (input.inputs.size() != 4) {
 		throw InvalidInputException("ufsecp_scan requires 4 arguments: TABLE, scan_private_key BLOB, "
 		                            "spend_public_key BLOB, and label_keys LIST[BLOB]");
+	}
+
+	// --- Validate the input table columns (txid, height, tweak_key, outputs) ---
+	auto &table_types = input.input_table_types;
+	if (table_types.size() != 4 || table_types[0].id() != LogicalTypeId::BLOB ||
+	    table_types[1].id() != LogicalTypeId::INTEGER || table_types[2].id() != LogicalTypeId::BLOB ||
+	    table_types[3].id() != LogicalTypeId::LIST ||
+	    ListType::GetChildType(table_types[3]).id() != LogicalTypeId::BIGINT) {
+		string got;
+		for (auto &type : table_types) {
+			got += (got.empty() ? "" : ", ") + type.ToString();
+		}
+		throw InvalidInputException(
+		    "ufsecp_scan input table must have 4 columns (txid BLOB, height INTEGER, tweak_key BLOB, "
+		    "outputs BIGINT[]), got (%s)",
+		    got);
 	}
 
 	// --- Validate scan_private_key (32-byte BLOB) ---
