@@ -846,6 +846,9 @@ static unique_ptr<FunctionData> UfsecpScanBind(ClientContext &context, TableFunc
 	auto bs_entry = input.named_parameters.find("batch_size");
 	if (bs_entry != input.named_parameters.end()) {
 		auto &bsv = bs_entry->second;
+		if (bsv.IsNull()) {
+			throw InvalidInputException("batch_size must not be NULL");
+		}
 		if (bsv.type().id() != LogicalTypeId::INTEGER && bsv.type().id() != LogicalTypeId::BIGINT) {
 			throw InvalidInputException("batch_size parameter must be an INTEGER");
 		}
@@ -868,10 +871,13 @@ static unique_ptr<FunctionData> UfsecpScanBind(ClientContext &context, TableFunc
 	auto tr_entry = input.named_parameters.find("total_rows");
 	if (tr_entry != input.named_parameters.end()) {
 		auto &trv = tr_entry->second;
-		if (trv.type().id() != LogicalTypeId::INTEGER && trv.type().id() != LogicalTypeId::BIGINT) {
-			throw InvalidInputException("total_rows parameter must be an INTEGER");
+		if (trv.type().id() != LogicalTypeId::BIGINT) {
+			throw InvalidInputException("total_rows parameter must be a BIGINT");
 		}
-		int64_t tr_int = IntegerValue::Get(trv);
+		if (trv.IsNull()) {
+			throw InvalidInputException("total_rows must not be NULL");
+		}
+		int64_t tr_int = BigIntValue::Get(trv);
 		if (tr_int < 0) {
 			throw InvalidInputException("total_rows must be non-negative, got %lld", tr_int);
 		}
@@ -885,6 +891,9 @@ static unique_ptr<FunctionData> UfsecpScanBind(ClientContext &context, TableFunc
 		auto &bev = be_entry->second;
 		if (bev.type().id() != LogicalTypeId::VARCHAR) {
 			throw InvalidInputException("backend parameter must be a string ('cpu', 'gpu', or 'auto')");
+		}
+		if (bev.IsNull()) {
+			throw InvalidInputException("backend must not be NULL");
 		}
 		backend_str = StringValue::Get(bev);
 		if (backend_str != "cpu" && backend_str != "gpu" && backend_str != "auto") {
