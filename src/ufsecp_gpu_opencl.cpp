@@ -294,35 +294,52 @@ static void EnsureOclGenLutBuilt() {
 		return;
 	}
 
+	// On any failure the LUT stays unavailable: the full pipeline then declines and the scan falls back
 	{
 		std::lock_guard<std::mutex> lock(g_ocl_mutex);
 
 		clSetKernelArg(g_lut_base_kernel, 0, sizeof(cl_mem), &d_bases);
 		size_t one = 1;
-		clEnqueueNDRangeKernel(queue, g_lut_base_kernel, 1, nullptr, &one, &one, 0, nullptr, nullptr);
-		clFinish(queue);
+		err = clEnqueueNDRangeKernel(queue, g_lut_base_kernel, 1, nullptr, &one, &one, 0, nullptr, nullptr);
+		if (err == CL_SUCCESS)
+			err = clFinish(queue);
 
-		clSetKernelArg(g_lut_build_kernel, 0, sizeof(cl_mem), &d_bases);
-		clSetKernelArg(g_lut_build_kernel, 1, sizeof(cl_mem), &d_lut);
-		clSetKernelArg(g_lut_build_kernel, 2, sizeof(cl_mem), &d_h_buf);
 		int n_entries = N;
-		clSetKernelArg(g_lut_build_kernel, 3, sizeof(int), &n_entries);
-		size_t build_global = SLICES, build_local = 1;
-		clEnqueueNDRangeKernel(queue, g_lut_build_kernel, 1, nullptr, &build_global, &build_local, 0, nullptr, nullptr);
-		clFinish(queue);
+		if (err == CL_SUCCESS) {
+			clSetKernelArg(g_lut_build_kernel, 0, sizeof(cl_mem), &d_bases);
+			clSetKernelArg(g_lut_build_kernel, 1, sizeof(cl_mem), &d_lut);
+			clSetKernelArg(g_lut_build_kernel, 2, sizeof(cl_mem), &d_h_buf);
+			clSetKernelArg(g_lut_build_kernel, 3, sizeof(int), &n_entries);
+			size_t build_global = SLICES, build_local = 1;
+			err = clEnqueueNDRangeKernel(queue, g_lut_build_kernel, 1, nullptr, &build_global, &build_local, 0, nullptr,
+			                             nullptr);
+			if (err == CL_SUCCESS)
+				err = clFinish(queue);
+		}
 
-		clSetKernelArg(g_lut_convert_kernel, 0, sizeof(cl_mem), &d_lut);
-		clSetKernelArg(g_lut_convert_kernel, 1, sizeof(cl_mem), &d_h_buf);
-		clSetKernelArg(g_lut_convert_kernel, 2, sizeof(int), &n_entries);
-		int conv_total = SLICES * (N - 2);
-		size_t conv_local = 256;
-		size_t conv_global = ((conv_total + conv_local - 1) / conv_local) * conv_local;
-		clEnqueueNDRangeKernel(queue, g_lut_convert_kernel, 1, nullptr, &conv_global, &conv_local, 0, nullptr, nullptr);
-		clFinish(queue);
+		if (err == CL_SUCCESS) {
+			clSetKernelArg(g_lut_convert_kernel, 0, sizeof(cl_mem), &d_lut);
+			clSetKernelArg(g_lut_convert_kernel, 1, sizeof(cl_mem), &d_h_buf);
+			clSetKernelArg(g_lut_convert_kernel, 2, sizeof(int), &n_entries);
+			int conv_total = SLICES * (N - 2);
+			size_t conv_local = 256;
+			size_t conv_global = ((conv_total + conv_local - 1) / conv_local) * conv_local;
+			err = clEnqueueNDRangeKernel(queue, g_lut_convert_kernel, 1, nullptr, &conv_global, &conv_local, 0, nullptr,
+			                             nullptr);
+			if (err == CL_SUCCESS)
+				err = clFinish(queue);
+		}
 	}
 
 	clReleaseMemObject(d_h_buf);
 	clReleaseMemObject(d_bases);
+
+	if (err != CL_SUCCESS) {
+		fprintf(stderr, "[OpenCL] Generator LUT build failed: err=%d\n", err);
+		clReleaseMemObject(d_lut);
+		g_ocl_lut_built = true;
+		return;
+	}
 
 	g_ocl_gen_lut = d_lut;
 	g_ocl_lut_built = true;
@@ -701,8 +718,15 @@ int UfsecpOclRunKernelsFull(void *state_handle, uint8_t *match_flags, uint32_t c
 		}
 	}
 
-	clEnqueueReadBuffer(queue, state->match_flags_buf, CL_TRUE, 0, count, match_flags, 0, nullptr, nullptr);
-	clFinish(queue);
+	// A kernel that fails while executing is reported here, not at enqueue
+	cl_int err =
+	    clEnqueueReadBuffer(queue, state->match_flags_buf, CL_TRUE, 0, count, match_flags, 0, nullptr, nullptr);
+	if (err == CL_SUCCESS)
+		err = clFinish(queue);
+	if (err != CL_SUCCESS) {
+		fprintf(stderr, "[OpenCL] Full pipeline execution failed: err=%d\n", err);
+		return -1;
+	}
 
 	return 0;
 }
@@ -811,10 +835,12 @@ int UfsecpOclRunKernels(void *state_handle, uint8_t *out_x, uint8_t *out_y, uint
 		if (err != CL_SUCCESS)
 			return -1;
 
-		clEnqueueReadBuffer(queue, state->out_x_buf, CL_TRUE, 0, count * 32, out_x, 0, nullptr, nullptr);
-		clEnqueueReadBuffer(queue, state->out_y_buf, CL_TRUE, 0, count * 32, out_y, 0, nullptr, nullptr);
-		clFinish(queue);
-		return 0;
+		err = clEnqueueReadBuffer(queue, state->out_x_buf, CL_TRUE, 0, count * 32, out_x, 0, nullptr, nullptr);
+		if (err == CL_SUCCESS)
+			err = clEnqueueReadBuffer(queue, state->out_y_buf, CL_TRUE, 0, count * 32, out_y, 0, nullptr, nullptr);
+		if (err == CL_SUCCESS)
+			err = clFinish(queue);
+		return (err == CL_SUCCESS) ? 0 : -1;
 	}
 
 	// Multi-dispatch fallback

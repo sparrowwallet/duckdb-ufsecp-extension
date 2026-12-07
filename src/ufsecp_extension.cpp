@@ -112,7 +112,7 @@ enum class GpuBackend { NONE, CUDA, OPENCL, METAL };
 
 static GpuBackend g_gpu_backend = GpuBackend::NONE;
 static int g_num_gpus = 0;
-static bool g_gpu_detected = false;
+static std::atomic<bool> g_gpu_detected {false};
 static std::mutex g_gpu_init_mutex;
 
 // Function pointers for the active GPU backend — full pipeline (phases 1-6).

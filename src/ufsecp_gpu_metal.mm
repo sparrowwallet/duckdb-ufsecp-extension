@@ -187,6 +187,27 @@ static void affine_to_le(const mtl::HostAffinePoint &ap, uint8_t *out_x, uint8_t
 }
 
 // ============================================================================
+// Checked dispatch and allocation helpers
+// ============================================================================
+
+// Dispatch and report failure, so that a GPU error falls back to the CPU instead of returning empty results.
+// The threadgroup size is capped at the pipeline's limit, which depends on the device and the kernel.
+static bool DispatchChecked(const mtl::ComputePipeline &pipeline, uint32_t grid_size, uint32_t threadgroup_size,
+                            const std::vector<mtl::MetalBuffer *> &buffers) {
+    uint32_t max_tg = pipeline.max_total_threads_per_threadgroup();
+    if (max_tg == 0)
+        return false;
+    return g_runtime->dispatch_sync_checked(pipeline, grid_size, std::min(threadgroup_size, max_tg), buffers);
+}
+
+static bool AllValid(std::initializer_list<const mtl::MetalBuffer *> buffers) {
+    for (auto *buffer : buffers)
+        if (!buffer->valid())
+            return false;
+    return true;
+}
+
+// ============================================================================
 // BIP352 midstate computation using OpenSSL SHA-256
 // ============================================================================
 
@@ -227,11 +248,18 @@ static void EnsureGenLutBuilt() {
     }
 
     // Step 1: Compute GEN_LUT_SLICES base points
+    // On any failure the LUT stays unavailable: the full pipeline then declines and the scan falls back
     auto bases_buf = g_runtime->alloc_buffer(GEN_LUT_SLICES * AFFINE_POINT_SIZE);
-    {
+    bool ok = bases_buf.valid();
+    if (ok) {
         std::lock_guard<std::mutex> mlock(g_metal_mutex);
         std::vector<mtl::MetalBuffer *> bufs = {&bases_buf};
-        g_runtime->dispatch_sync(g_lut_base_pipeline, 1, 1, bufs);
+        ok = DispatchChecked(g_lut_base_pipeline, 1, 1, bufs);
+    }
+    if (!ok) {
+        fprintf(stderr, "[Metal] Generator LUT build failed\n");
+        g_lut_built = true;
+        return;
     }
 
     // Step 2: Allocate LUT (64 MB) + temp H buffer (32 MB)
@@ -241,7 +269,8 @@ static void EnsureGenLutBuilt() {
         (size_t)GEN_LUT_TOTAL * FIELD_ELEMENT_SIZE);
     auto n_buf = g_runtime->alloc_buffer(sizeof(int));
 
-    if (!lut_buf.valid() || !h_buf.valid()) {
+    if (!AllValid({&lut_buf, &h_buf, &n_buf})) {
+        fprintf(stderr, "[Metal] Generator LUT build failed\n");
         g_lut_built = true;
         return;
     }
@@ -254,19 +283,22 @@ static void EnsureGenLutBuilt() {
         std::lock_guard<std::mutex> mlock(g_metal_mutex);
         std::vector<mtl::MetalBuffer *> bufs = {
             &bases_buf, &lut_buf, &h_buf, &n_buf};
-        g_runtime->dispatch_sync(
-            g_lut_build_pipeline, GEN_LUT_SLICES, 1, bufs);
+        ok = DispatchChecked(g_lut_build_pipeline, GEN_LUT_SLICES, 1, bufs);
     }
 
     // Step 4: Parallel affine conversion
     int conv_total = GEN_LUT_SLICES * (GEN_LUT_N - 2);
     uint32_t tg = g_lut_convert_pipeline.threadExecutionWidth();
     if (tg == 0) tg = 256;
-    {
+    if (ok) {
         std::lock_guard<std::mutex> mlock(g_metal_mutex);
         std::vector<mtl::MetalBuffer *> bufs = {&lut_buf, &h_buf, &n_buf};
-        g_runtime->dispatch_sync(
-            g_lut_convert_pipeline, conv_total, tg, bufs);
+        ok = DispatchChecked(g_lut_convert_pipeline, conv_total, tg, bufs);
+    }
+    if (!ok) {
+        fprintf(stderr, "[Metal] Generator LUT build failed\n");
+        g_lut_built = true;
+        return;
     }
 
     // Publish
@@ -351,6 +383,11 @@ void *UfsecpMetalLaunchBatch(const uint8_t *scan_key, const uint8_t *tweak_data,
         state->out_y_buf = g_runtime->alloc_buffer(count * 32);
         state->midstate_buf = g_runtime->alloc_buffer(8 * sizeof(uint32_t));
         state->count_buf = g_runtime->alloc_buffer(sizeof(uint32_t));
+        if (!AllValid({&state->tweak_buf, &state->scan_plan_buf, &state->out_x_buf, &state->out_y_buf,
+                       &state->midstate_buf, &state->count_buf})) {
+            delete state;
+            return nullptr;
+        }
 
         std::memcpy(state->tweak_buf.contents(), tweak_data, count * 64);
         std::memcpy(state->scan_plan_buf.contents(), precomp, 264);
@@ -383,6 +420,7 @@ int UfsecpMetalRunKernels(void *state_handle, uint8_t *out_x, uint8_t *out_y, ui
         uint32_t tg = g_fused_pipeline.threadExecutionWidth();
         if (tg == 0) tg = 256;
 
+        bool ok;
         if (g_lut_available) {
             std::lock_guard<std::mutex> lock(g_metal_mutex);
             std::vector<mtl::MetalBuffer *> bufs = {
@@ -391,8 +429,7 @@ int UfsecpMetalRunKernels(void *state_handle, uint8_t *out_x, uint8_t *out_y, ui
                 &state->midstate_buf, &state->count_buf,
                 &g_gen_lut_buf
             };
-            g_runtime->dispatch_sync(
-                g_fused_lut_pipeline, state->count, tg, bufs);
+            ok = DispatchChecked(g_fused_lut_pipeline, state->count, tg, bufs);
         } else {
             std::lock_guard<std::mutex> lock(g_metal_mutex);
             std::vector<mtl::MetalBuffer *> bufs = {
@@ -400,9 +437,10 @@ int UfsecpMetalRunKernels(void *state_handle, uint8_t *out_x, uint8_t *out_y, ui
                 &state->out_x_buf, &state->out_y_buf,
                 &state->midstate_buf, &state->count_buf
             };
-            g_runtime->dispatch_sync(
-                g_fused_pipeline, state->count, tg, bufs);
+            ok = DispatchChecked(g_fused_pipeline, state->count, tg, bufs);
         }
+        if (!ok)
+            return -1;
 
         std::memcpy(out_x, state->out_x_buf.contents(), state->count * 32);
         std::memcpy(out_y, state->out_y_buf.contents(), state->count * 32);
@@ -430,6 +468,8 @@ int UfsecpMetalRunKernels(void *state_handle, uint8_t *out_x, uint8_t *out_y, ui
     auto scalars_buf = g_runtime->alloc_buffer(count * scalar_size);
     auto results_buf = g_runtime->alloc_buffer(count * affine_size);
     auto cnt_buf = g_runtime->alloc_buffer(4);
+    if (!AllValid({&bases_buf, &scalars_buf, &results_buf, &cnt_buf}))
+        return -1;
 
     std::memcpy(bases_buf.contents(), state->tweak_points.data(), count * affine_size);
     std::memcpy(scalars_buf.contents(), state->scan_scalars.data(), count * scalar_size);
@@ -438,7 +478,8 @@ int UfsecpMetalRunKernels(void *state_handle, uint8_t *out_x, uint8_t *out_y, ui
     {
         std::lock_guard<std::mutex> lock(g_metal_mutex);
         std::vector<mtl::MetalBuffer *> smul_bufs = {&bases_buf, &scalars_buf, &results_buf, &cnt_buf};
-        g_runtime->dispatch_sync(g_scalar_mul_pipeline, count, tg, smul_bufs);
+        if (!DispatchChecked(g_scalar_mul_pipeline, count, tg, smul_bufs))
+            return -1;
     }
 
     // Phase 2: Read affine results (unified memory -- direct access)
@@ -446,6 +487,8 @@ int UfsecpMetalRunKernels(void *state_handle, uint8_t *out_x, uint8_t *out_y, ui
 
     // Phase 3: CPU -- serialize compressed + tagged SHA-256 -> hash scalars
     auto hash_scalars_buf = g_runtime->alloc_buffer(count * scalar_size);
+    if (!hash_scalars_buf.valid())
+        return -1;
     auto *hash_data = static_cast<uint8_t *>(hash_scalars_buf.contents());
 
     for (uint32_t i = 0; i < count; i++) {
@@ -463,6 +506,8 @@ int UfsecpMetalRunKernels(void *state_handle, uint8_t *out_x, uint8_t *out_y, ui
     // Phase 4: GPU generator_mul_batch -- output[i] = hash[i] * G
     auto gen_results_buf = g_runtime->alloc_buffer(count * affine_size);
     auto gen_cnt_buf = g_runtime->alloc_buffer(4);
+    if (!AllValid({&gen_results_buf, &gen_cnt_buf}))
+        return -1;
     gen_cnt_buf.write(&count, 1);
 
     uint32_t tg_gen = g_generator_mul_pipeline.threadExecutionWidth();
@@ -471,7 +516,8 @@ int UfsecpMetalRunKernels(void *state_handle, uint8_t *out_x, uint8_t *out_y, ui
     {
         std::lock_guard<std::mutex> lock(g_metal_mutex);
         std::vector<mtl::MetalBuffer *> gmul_bufs = {&hash_scalars_buf, &gen_results_buf, &gen_cnt_buf};
-        g_runtime->dispatch_sync(g_generator_mul_pipeline, count, tg_gen, gmul_bufs);
+        if (!DispatchChecked(g_generator_mul_pipeline, count, tg_gen, gmul_bufs))
+            return -1;
     }
 
     // Convert Metal affine points to LE bytes for CPU consumption
@@ -518,31 +564,45 @@ void *UfsecpMetalLaunchBatchFull(
     state->full_pipeline = true;
     state->use_fused = false;
 
-    // Tweak data + scan plan
+    // JacobianPoint in Metal: 3*FieldElement(32) + uint(4) = 100 bytes
+    static constexpr size_t JACOBIAN_POINT_SIZE = 3 * 32 + 4;
+    static constexpr size_t SPEND_SIZE = 64 + UFSECP_GPU_MAX_LABEL_KEYS * 64 + 4;
+
+    // Allocate everything first, so that a failed allocation declines the batch before any buffer is written
     state->tweak_buf = g_runtime->alloc_buffer((size_t)count * 64);
     state->scan_plan_buf = g_runtime->alloc_buffer(264);
+    state->spend_buf = g_runtime->alloc_buffer(SPEND_SIZE);
+    state->output_prefixes_buf = g_runtime->alloc_buffer((size_t)total_outputs * sizeof(int64_t));
+    state->output_offsets_buf = g_runtime->alloc_buffer((size_t)count * sizeof(uint32_t));
+    state->output_lengths_buf = g_runtime->alloc_buffer((size_t)count * sizeof(uint32_t));
+    state->cand_x_buf = g_runtime->alloc_buffer((size_t)count * FIELD_ELEMENT_SIZE);
+    state->cand_z_buf = g_runtime->alloc_buffer((size_t)count * FIELD_ELEMENT_SIZE);
+    state->output_pts_buf = g_runtime->alloc_buffer((size_t)count * JACOBIAN_POINT_SIZE);
+    state->match_flags_buf = g_runtime->alloc_buffer((size_t)count);
+    state->midstate_buf = g_runtime->alloc_buffer(8 * sizeof(uint32_t));
+    state->count_buf = g_runtime->alloc_buffer(sizeof(uint32_t));
+    if (!AllValid({&state->tweak_buf, &state->scan_plan_buf, &state->spend_buf, &state->output_prefixes_buf,
+                   &state->output_offsets_buf, &state->output_lengths_buf, &state->cand_x_buf, &state->cand_z_buf,
+                   &state->output_pts_buf, &state->match_flags_buf, &state->midstate_buf, &state->count_buf})) {
+        delete state;
+        return nullptr;
+    }
+
+    // Tweak data + scan plan
     std::memcpy(state->tweak_buf.contents(), tweak_data, (size_t)count * 64);
     std::memcpy(state->scan_plan_buf.contents(), precomp, 264);
 
     // Spend key + labels (per-batch, so concurrent scans with different keys
     // do not race on a shared global)
-    static constexpr size_t SPEND_SIZE = 64 + UFSECP_GPU_MAX_LABEL_KEYS * 64 + 4;
     uint8_t spend_data[SPEND_SIZE] = {};
     std::memcpy(spend_data, spend_xy, 64);
     int n = (num_labels > UFSECP_GPU_MAX_LABEL_KEYS) ? UFSECP_GPU_MAX_LABEL_KEYS : num_labels;
     if (label_keys_xy && n > 0)
         std::memcpy(spend_data + 64, label_keys_xy, (size_t)n * 64);
     spend_data[64 + UFSECP_GPU_MAX_LABEL_KEYS * 64] = (uint8_t)n;
-    state->spend_buf = g_runtime->alloc_buffer(SPEND_SIZE);
     std::memcpy(state->spend_buf.contents(), spend_data, SPEND_SIZE);
 
     // Output prefix data
-    state->output_prefixes_buf = g_runtime->alloc_buffer(
-        (size_t)total_outputs * sizeof(int64_t));
-    state->output_offsets_buf = g_runtime->alloc_buffer(
-        (size_t)count * sizeof(uint32_t));
-    state->output_lengths_buf = g_runtime->alloc_buffer(
-        (size_t)count * sizeof(uint32_t));
     std::memcpy(state->output_prefixes_buf.contents(), output_prefixes,
                 (size_t)total_outputs * sizeof(int64_t));
     std::memcpy(state->output_offsets_buf.contents(), output_offsets,
@@ -550,21 +610,7 @@ void *UfsecpMetalLaunchBatchFull(
     std::memcpy(state->output_lengths_buf.contents(), output_lengths,
                 (size_t)count * sizeof(uint32_t));
 
-    // Intermediate buffers
-    state->cand_x_buf = g_runtime->alloc_buffer((size_t)count * FIELD_ELEMENT_SIZE);
-    state->cand_z_buf = g_runtime->alloc_buffer((size_t)count * FIELD_ELEMENT_SIZE);
-
-    // JacobianPoint in Metal: 3*FieldElement(32) + uint(4) = 100 bytes
-    static constexpr size_t JACOBIAN_POINT_SIZE = 3 * 32 + 4;
-    state->output_pts_buf = g_runtime->alloc_buffer(
-        (size_t)count * JACOBIAN_POINT_SIZE);
-
-    // Match flags
-    state->match_flags_buf = g_runtime->alloc_buffer((size_t)count);
-
     // Midstate + count
-    state->midstate_buf = g_runtime->alloc_buffer(8 * sizeof(uint32_t));
-    state->count_buf = g_runtime->alloc_buffer(sizeof(uint32_t));
     std::memcpy(state->midstate_buf.contents(), g_bip352_midstate, 32);
     state->count_buf.write(&count, 1);
 
@@ -592,7 +638,8 @@ int UfsecpMetalRunKernelsFull(void *state_handle, uint8_t *match_flags, uint32_t
             &state->cand_x_buf, &state->cand_z_buf,
             &state->output_pts_buf, &state->count_buf
         };
-        g_runtime->dispatch_sync(g_full_pass1_pipeline, state->count, tg, bufs);
+        if (!DispatchChecked(g_full_pass1_pipeline, state->count, tg, bufs))
+            return -1;
     }
 
     // Pass 2: batch inversion + matching
@@ -606,7 +653,8 @@ int UfsecpMetalRunKernelsFull(void *state_handle, uint8_t *match_flags, uint32_t
             &state->output_lengths_buf, &state->match_flags_buf,
             &state->count_buf
         };
-        g_runtime->dispatch_sync(g_batch_inv_pipeline, state->count, tg, bufs);
+        if (!DispatchChecked(g_batch_inv_pipeline, state->count, tg, bufs))
+            return -1;
     }
 
     // Read match flags (unified memory — direct access)

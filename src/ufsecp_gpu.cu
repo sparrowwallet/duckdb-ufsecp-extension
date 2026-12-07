@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <atomic>
 
 #include "secp256k1.cuh"
 #include "ecdsa.cuh"
@@ -147,7 +148,7 @@ static constexpr int GEN_LUT_TOTAL = GEN_LUT_SLICES * GEN_LUT_N;
 
 static constexpr int MAX_CUDA_DEVICES = 16;
 static AffinePoint* g_gen_lut[MAX_CUDA_DEVICES] = {};
-static bool g_lut_built[MAX_CUDA_DEVICES] = {};
+static std::atomic<bool> g_lut_built[MAX_CUDA_DEVICES];
 static std::mutex g_lut_mutex;
 
 __device__ inline void scalar_mul_gen_lut(
@@ -307,41 +308,58 @@ __global__ void GenLutConvertZinvKernel(
 
 static void EnsureGenLutBuilt(int device_id) {
     if (device_id < 0 || device_id >= MAX_CUDA_DEVICES) return;
-    if (g_lut_built[device_id]) return;
+    // Workers build the LUT lazily, so the fast path needs acquire to see g_gen_lut published by another thread
+    if (g_lut_built[device_id].load(std::memory_order_acquire)) return;
     std::lock_guard<std::mutex> lock(g_lut_mutex);
-    if (g_lut_built[device_id]) return;
+    if (g_lut_built[device_id].load(std::memory_order_relaxed)) return;
 
     cudaSetDevice(device_id);
-    AffinePoint* d_lut = nullptr;
 
+    // On any failure the LUT stays unavailable: the full pipeline then declines and the scan falls back
     AffinePoint* d_bases = nullptr;
-    if (cudaMalloc(&d_bases, GEN_LUT_SLICES * sizeof(AffinePoint)) != cudaSuccess) {
-        g_lut_built[device_id] = true; return;
-    }
-    ComputeLutBasePoints<<<1, 1>>>(d_bases);
-    cudaDeviceSynchronize();
-
-    if (cudaMalloc(&d_lut, (size_t)GEN_LUT_TOTAL * sizeof(AffinePoint)) != cudaSuccess) {
-        cudaFree(d_bases); g_lut_built[device_id] = true; return;
-    }
+    AffinePoint* d_lut = nullptr;
     FieldElement* d_h_buf = nullptr;
-    if (cudaMalloc(&d_h_buf, (size_t)GEN_LUT_TOTAL * sizeof(FieldElement)) != cudaSuccess) {
-        cudaFree(d_bases); cudaFree(d_lut); g_lut_built[device_id] = true; return;
+    cudaError_t err = cudaMalloc(&d_bases, GEN_LUT_SLICES * sizeof(AffinePoint));
+    if (err == cudaSuccess)
+        err = cudaMalloc(&d_lut, (size_t)GEN_LUT_TOTAL * sizeof(AffinePoint));
+    if (err == cudaSuccess)
+        err = cudaMalloc(&d_h_buf, (size_t)GEN_LUT_TOTAL * sizeof(FieldElement));
+
+    if (err == cudaSuccess) {
+        ComputeLutBasePoints<<<1, 1>>>(d_bases);
+        err = cudaGetLastError();
+        if (err == cudaSuccess)
+            err = cudaDeviceSynchronize();
     }
 
-    GenLutBuildAffineKernel<<<GEN_LUT_SLICES, 1>>>(d_bases, d_lut, d_h_buf, GEN_LUT_N);
-    cudaDeviceSynchronize();
+    if (err == cudaSuccess) {
+        GenLutBuildAffineKernel<<<GEN_LUT_SLICES, 1>>>(d_bases, d_lut, d_h_buf, GEN_LUT_N);
+        err = cudaGetLastError();
+        if (err == cudaSuccess)
+            err = cudaDeviceSynchronize();
+    }
 
-    int conv_total = GEN_LUT_SLICES * (GEN_LUT_N - 2);
-    int conv_blocks = (conv_total + 255) / 256;
-    GenLutConvertZinvKernel<<<conv_blocks, 256>>>(d_lut, d_h_buf, GEN_LUT_N);
-    cudaDeviceSynchronize();
+    if (err == cudaSuccess) {
+        int conv_total = GEN_LUT_SLICES * (GEN_LUT_N - 2);
+        int conv_blocks = (conv_total + 255) / 256;
+        GenLutConvertZinvKernel<<<conv_blocks, 256>>>(d_lut, d_h_buf, GEN_LUT_N);
+        err = cudaGetLastError();
+        if (err == cudaSuccess)
+            err = cudaDeviceSynchronize();
+    }
 
-    cudaFree(d_h_buf);
-    cudaFree(d_bases);
+    if (d_h_buf) cudaFree(d_h_buf);
+    if (d_bases) cudaFree(d_bases);
+
+    if (err != cudaSuccess) {
+        fprintf(stderr, "[CUDA] Generator LUT build failed on device %d: %s\n", device_id, cudaGetErrorString(err));
+        if (d_lut) cudaFree(d_lut);
+        g_lut_built[device_id].store(true, std::memory_order_release);
+        return;
+    }
 
     g_gen_lut[device_id] = d_lut;
-    g_lut_built[device_id] = true;
+    g_lut_built[device_id].store(true, std::memory_order_release);
     fprintf(stderr, "[CUDA] Generator LUT built on device %d (%d MB)\n",
             device_id, (int)(GEN_LUT_TOTAL * sizeof(AffinePoint) / (1024 * 1024)));
 }
